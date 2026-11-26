@@ -1,0 +1,1169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MermaidStudio Preview</title>
+  <script src="./mermaid.min.js"></script>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    }
+    #viewport {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      cursor: grab;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      outline: none;
+    }
+    #viewport.dragging {
+      cursor: grabbing;
+    }
+    #viewport.checkerboard {
+      background-color: #f4f4f6;
+      background-image:
+        linear-gradient(45deg, #e2e2e8 25%, transparent 25%),
+        linear-gradient(-45deg, #e2e2e8 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #e2e2e8 75%),
+        linear-gradient(-45deg, transparent 75%, #e2e2e8 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+    }
+    #viewport.checkerboard.dark-ui {
+      background-color: #1c1c1e;
+      background-image:
+        linear-gradient(45deg, #262629 25%, transparent 25%),
+        linear-gradient(-45deg, #262629 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #262629 75%),
+        linear-gradient(-45deg, transparent 75%, #262629 75%);
+    }
+    #canvas-layer {
+      position: absolute;
+      top: 0;
+      left: 0;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+    #diagram-container {
+      display: inline-block;
+      padding: 24px;
+      border-radius: 8px;
+      transition: opacity 0.15s ease;
+    }
+    #diagram-container svg {
+      display: block;
+      max-width: none !important;
+    }
+    #diagram-container svg g.node {
+      cursor: grab;
+    }
+    #viewport.node-dragging,
+    #viewport.node-dragging #diagram-container svg g.node {
+      cursor: grabbing;
+    }
+
+    #diagram-container svg g.node.selected > rect,
+    #diagram-container svg g.node.selected > polygon,
+    #diagram-container svg g.node.selected > circle,
+    #diagram-container svg g.node.selected > ellipse,
+    #diagram-container svg g.node.selected > path {
+      stroke: #0a84ff !important;
+      stroke-width: 3px !important;
+    }
+    #diagram-container svg g.node.selected {
+      filter: drop-shadow(0 0 5px rgba(10, 132, 255, 0.85));
+    }
+    #empty-state {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: #8e8e93;
+      font-size: 14px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport" class="checkerboard" tabindex="0">
+    <div id="canvas-layer">
+      <div id="diagram-container"></div>
+    </div>
+    <div id="empty-state">Enter Mermaid code to preview your diagram</div>
+  </div>
+
+  <script>
+    const viewport = document.getElementById('viewport');
+    const canvasLayer = document.getElementById('canvas-layer');
+    const container = document.getElementById('diagram-container');
+    const emptyState = document.getElementById('empty-state');
+
+    let renderCounter = 0;
+    let scale = 1.0;
+    let panX = 0;
+    let panY = 0;
+    let isPanning = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let isNodeDragging = false;
+    let draggedNode = null;
+    let nodeDragOrigin = null;
+    let nodeDragMoved = false;
+    let connectedEdges = [];
+    let connectedLabels = [];
+    let selectedNode = null;
+    let selectedNodeKey = null;
+    let lastSvgWidth = 0;
+    let lastSvgHeight = 0;
+    let lastSvgString = '';
+    let baseViewBox = null;
+    let hasInitialFit = false;
+
+    function postToSwift(payload) {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mermaidBridge) {
+        window.webkit.messageHandlers.mermaidBridge.postMessage(payload);
+      }
+    }
+
+    function applyTransform(notify = true) {
+      canvasLayer.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+      if (notify) postToSwift({ type: 'zoomChanged', zoom: scale });
+    }
+
+    function centerDiagram(fit = false, notify = true) {
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      const cw = container.offsetWidth;
+      const ch = container.offsetHeight;
+      if (cw <= 0 || ch <= 0) return;
+
+      if (fit) {
+        const margin = 40;
+        const sx = (vw - margin) / cw;
+        const sy = (vh - margin) / ch;
+        scale = Math.max(0.1, Math.min(2.5, Math.min(sx, sy)));
+      }
+
+      panX = (vw - cw * scale) / 2;
+      panY = (vh - ch * scale) / 2;
+      applyTransform(notify);
+    }
+
+    window.centerDiagram = centerDiagram;
+
+    window.setZoom = function(newScale) {
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      const cx = vw / 2;
+      const cy = vh / 2;
+      const clamped = Math.max(0.1, Math.min(8.0, newScale));
+      const ratio = clamped / scale;
+      panX = cx - (cx - panX) * ratio;
+      panY = cy - (cy - panY) * ratio;
+      scale = clamped;
+      applyTransform();
+    };
+
+    window.zoomIn = function() { window.setZoom(scale * 1.2); };
+    window.zoomOut = function() { window.setZoom(scale / 1.2); };
+    window.resetZoom = function() {
+      scale = 1.0;
+      centerDiagram(false);
+    };
+    window.fitToView = function() {
+      centerDiagram(true);
+    };
+
+    window.setDiagramPadding = function(px) {
+      const value = Math.max(0, Number(px) || 0);
+      container.style.padding = value + 'px';
+      requestAnimationFrame(() => centerDiagram(false, false));
+    };
+
+    window.setPreviewBackground = function(mode, customHex, showGrid) {
+      viewport.classList.remove('checkerboard', 'dark-ui');
+      viewport.style.backgroundColor = '';
+      container.style.backgroundColor = 'transparent';
+
+      if (mode === 'transparent') {
+        if (showGrid) {
+          viewport.classList.add('checkerboard');
+          if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            viewport.classList.add('dark-ui');
+          }
+        } else {
+          viewport.style.backgroundColor = 'transparent';
+        }
+      } else if (mode === 'white') {
+        viewport.style.backgroundColor = '#ffffff';
+        container.style.backgroundColor = '#ffffff';
+      } else if (mode === 'dark') {
+        viewport.style.backgroundColor = '#1e1e2e';
+        container.style.backgroundColor = '#1e1e2e';
+      } else if (mode === 'custom') {
+        viewport.style.backgroundColor = customHex || '#ffffff';
+        container.style.backgroundColor = customHex || '#ffffff';
+      }
+    };
+
+    function getTranslate(el) {
+      const value = el && el.getAttribute('transform');
+      const match = value && value.match(/translate\(\s*([-\d.]+)[ ,]+([-\d.]+)\s*\)/);
+      return match ? { x: parseFloat(match[1]), y: parseFloat(match[2]) } : { x: 0, y: 0 };
+    }
+
+    function setTranslate(el, x, y) {
+      const round = (v) => Math.round(v * 100) / 100;
+      el.setAttribute('transform', `translate(${round(x)}, ${round(y)})`);
+    }
+
+    function svgNodeKey(nodeEl) {
+      const id = nodeEl.getAttribute('id') || '';
+      const match = id.match(/-flowchart-(.+)-\d+$/);
+      return match ? match[1] : null;
+    }
+
+    function selectedNodeLabel() {
+      if (!selectedNode) return selectedNodeKey || '';
+      const text = (selectedNode.textContent || '').replace(/\s+/g, ' ').trim();
+      return (text || selectedNodeKey || '').slice(0, 80);
+    }
+
+    function postSelection() {
+      postToSwift({
+        type: 'selectionChanged',
+        id: selectedNodeKey,
+        label: selectedNodeKey ? selectedNodeLabel() : null
+      });
+    }
+
+    function selectNode(nodeEl) {
+      const key = svgNodeKey(nodeEl);
+      if (!key) return;
+      if (selectedNode && selectedNode !== nodeEl) {
+        selectedNode.classList.remove('selected');
+      }
+      selectedNode = nodeEl;
+      selectedNodeKey = key;
+      nodeEl.classList.add('selected');
+      postSelection();
+    }
+
+    function deselectNode() {
+      if (!selectedNode && !selectedNodeKey) return;
+      if (selectedNode) selectedNode.classList.remove('selected');
+      selectedNode = null;
+      selectedNodeKey = null;
+      postSelection();
+    }
+
+    window.deleteSelectedNode = function() {
+      if (!selectedNodeKey) return;
+      postToSwift({
+        type: 'deleteNode',
+        id: selectedNodeKey,
+        label: selectedNodeLabel()
+      });
+    };
+
+    function parseEdgeEndpoints(id, nodeKeys) {
+      if (!id) return null;
+      const core = id.replace(/^L_/, '').replace(/_\d+$/, '');
+      for (let i = core.length - 1; i > 0; i--) {
+        if (core[i] !== '_') continue;
+        const source = core.slice(0, i);
+        const target = core.slice(i + 1);
+        if (nodeKeys.has(source) && nodeKeys.has(target)) return [source, target];
+      }
+      return null;
+    }
+
+    function parsePathData(d) {
+      const tokens = String(d || '').match(
+        /[AaCcHhLlMmQqSsTtVvZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g
+      ) || [];
+      const commands = [];
+      const points = [];
+      let i = 0;
+      let command = '';
+      let current = { x: 0, y: 0 };
+      let subpathStart = { x: 0, y: 0 };
+
+      const readNumber = () => {
+        if (i >= tokens.length || /^[A-Za-z]$/.test(tokens[i])) return 0;
+        const value = Number(tokens[i++]);
+        return Number.isFinite(value) ? value : 0;
+      };
+      const point = (x, y, relative) => {
+        const p = relative ? { x: current.x + x, y: current.y + y } : { x, y };
+        points.push(p);
+        return p;
+      };
+
+      while (i < tokens.length) {
+        const token = tokens[i];
+        if (/^[A-Za-z]$/.test(token)) {
+          command = token;
+          i++;
+        }
+        if (!command) break;
+
+        const type = command.toUpperCase();
+        const relative = command !== type;
+
+        if (type === 'Z') {
+          commands.push({ type: 'Z' });
+          current = { x: subpathStart.x, y: subpathStart.y };
+          command = '';
+          continue;
+        }
+
+        if (type === 'M') {
+          const p = point(readNumber(), readNumber(), relative);
+          commands.push({ type: 'M', points: [p] });
+          current = { x: p.x, y: p.y };
+          subpathStart = { x: p.x, y: p.y };
+          command = relative ? 'l' : 'L';
+          continue;
+        }
+
+        if (type === 'L') {
+          const p = point(readNumber(), readNumber(), relative);
+          commands.push({ type: 'L', points: [p] });
+          current = { x: p.x, y: p.y };
+          continue;
+        }
+
+        if (type === 'H') {
+          const x = readNumber();
+          const p = point(relative ? current.x + x : x, current.y, false);
+          commands.push({ type: 'L', points: [p] });
+          current = { x: p.x, y: p.y };
+          continue;
+        }
+
+        if (type === 'V') {
+          const y = readNumber();
+          const p = point(current.x, relative ? current.y + y : y, false);
+          commands.push({ type: 'L', points: [p] });
+          current = { x: p.x, y: p.y };
+          continue;
+        }
+
+        if (type === 'C') {
+          const p1 = point(readNumber(), readNumber(), relative);
+          const p2 = point(readNumber(), readNumber(), relative);
+          const p3 = point(readNumber(), readNumber(), relative);
+          commands.push({ type: 'C', points: [p1, p2, p3] });
+          current = { x: p3.x, y: p3.y };
+          continue;
+        }
+
+        if (type === 'S' || type === 'Q') {
+          const p1 = point(readNumber(), readNumber(), relative);
+          const p2 = point(readNumber(), readNumber(), relative);
+          commands.push({ type: type, points: [p1, p2] });
+          current = { x: p2.x, y: p2.y };
+          continue;
+        }
+
+        if (type === 'T') {
+          const p = point(readNumber(), readNumber(), relative);
+          commands.push({ type: 'T', points: [p] });
+          current = { x: p.x, y: p.y };
+          continue;
+        }
+
+        if (type === 'A') {
+          const rx = readNumber();
+          const ry = readNumber();
+          const rotation = readNumber();
+          const largeArc = readNumber();
+          const sweep = readNumber();
+          const p = point(readNumber(), readNumber(), relative);
+          commands.push({ type: 'A', rx, ry, rotation, largeArc, sweep, points: [p] });
+          current = { x: p.x, y: p.y };
+          continue;
+        }
+
+        return { commands: [], points: [] };
+      }
+
+      return { commands, points };
+    }
+
+    function serializePathData(commands, points) {
+      const format = (value) => {
+        const rounded = Math.round(value * 1000) / 1000;
+        return Object.is(rounded, -0) ? '0' : String(rounded);
+      };
+      const pair = (p) => `${format(p.x)},${format(p.y)}`;
+      let index = 0;
+      return commands.map((command) => {
+        switch (command.type) {
+          case 'M': return `M${pair(points[index++])}`;
+          case 'L': return `L${pair(points[index++])}`;
+          case 'C': return `C${pair(points[index++])} ${pair(points[index++])} ${pair(points[index++])}`;
+          case 'S': return `S${pair(points[index++])} ${pair(points[index++])}`;
+          case 'Q': return `Q${pair(points[index++])} ${pair(points[index++])}`;
+          case 'T': return `T${pair(points[index++])}`;
+          case 'A': {
+            const p = points[index++];
+            return `A${format(command.rx)} ${format(command.ry)} ${format(command.rotation)} ` +
+              `${format(command.largeArc)} ${format(command.sweep)} ${pair(p)}`;
+          }
+          case 'Z': return 'Z';
+          default: return '';
+        }
+      }).join('');
+    }
+
+    function shiftPathData(originalD, dx, dy, sourceMoved, targetMoved, isSelfLoop) {
+      if (!originalD || (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001)) return originalD;
+      const parsed = parsePathData(originalD);
+      if (!parsed.commands.length || parsed.points.length < 2) return originalD;
+      const count = parsed.points.length;
+      const shifted = parsed.points.map((p, index) => {
+        const t = count === 1 ? 0 : index / (count - 1);
+        const weight = isSelfLoop ? 1 : (sourceMoved ? 1 - t : 0) + (targetMoved ? t : 0);
+        return { x: p.x + dx * weight, y: p.y + dy * weight };
+      });
+      return serializePathData(parsed.commands, shifted);
+    }
+
+    function beginNodeDrag(nodeEl, event) {
+      const svgEl = container.querySelector('svg');
+      if (!svgEl) return false;
+      const key = svgNodeKey(nodeEl);
+      if (!key) return false;
+
+      selectNode(nodeEl);
+      if (viewport.focus) viewport.focus();
+
+      const nodeKeys = new Set(
+        Array.from(svgEl.querySelectorAll('g.node'))
+          .map(svgNodeKey)
+          .filter(Boolean)
+      );
+
+      connectedEdges = [];
+      svgEl.querySelectorAll('path[data-edge="true"]').forEach((edge) => {
+        const ends = parseEdgeEndpoints(edge.getAttribute('data-id'), nodeKeys);
+        if (!ends || (ends[0] !== key && ends[1] !== key)) return;
+        const d = edge.getAttribute('d');
+        if (!d) return;
+        connectedEdges.push({
+          el: edge,
+          d,
+          sourceMoved: ends[0] === key,
+          targetMoved: ends[1] === key,
+          isSelfLoop: ends[0] === key && ends[1] === key
+        });
+      });
+
+      connectedLabels = [];
+      const edgePaths = new Map();
+      svgEl.querySelectorAll('path[data-edge="true"][data-id]').forEach((edge) => {
+        edgePaths.set(edge.getAttribute('data-id'), edge);
+      });
+      svgEl.querySelectorAll('g.edgeLabel').forEach((wrapper) => {
+        const label = wrapper.querySelector('g.label[data-id]');
+        if (!label) return;
+        const ends = parseEdgeEndpoints(label.getAttribute('data-id'), nodeKeys);
+        if (!ends || (ends[0] !== key && ends[1] !== key)) return;
+        const isSelfLoop = ends[0] === key && ends[1] === key;
+        connectedLabels.push({
+          el: wrapper,
+          pathEl: edgePaths.get(label.getAttribute('data-id')) || null,
+          origin: getTranslate(wrapper),
+          factor: isSelfLoop ? 1 : 0.5
+        });
+      });
+
+      const origin = getTranslate(nodeEl);
+      nodeDragOrigin = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        x: origin.x,
+        y: origin.y
+      };
+      nodeDragMoved = false;
+      draggedNode = nodeEl;
+      isNodeDragging = true;
+      viewport.classList.add('node-dragging');
+      event.preventDefault();
+      return true;
+    }
+
+    function updateNodeDrag(event) {
+      if (!isNodeDragging || !draggedNode || !nodeDragOrigin) return;
+      const dx = (event.clientX - nodeDragOrigin.clientX) / scale;
+      const dy = (event.clientY - nodeDragOrigin.clientY) / scale;
+      if (Math.abs(dx) > 0.4 || Math.abs(dy) > 0.4) nodeDragMoved = true;
+      setTranslate(draggedNode, nodeDragOrigin.x + dx, nodeDragOrigin.y + dy);
+      connectedEdges.forEach((item) => {
+        item.el.setAttribute('d', shiftPathData(item.d, dx, dy,
+          item.sourceMoved, item.targetMoved, item.isSelfLoop));
+      });
+      connectedLabels.forEach((item) => {
+        const path = item.pathEl;
+        if (path && typeof path.getPointAtLength === 'function') {
+          try {
+            const mid = path.getPointAtLength(path.getTotalLength() / 2);
+            setTranslate(item.el, mid.x, mid.y);
+            return;
+          } catch (err) {
+          }
+        }
+        setTranslate(item.el, item.origin.x + dx * item.factor, item.origin.y + dy * item.factor);
+      });
+    }
+
+    function finishNodeDrag() {
+      if (!isNodeDragging) return;
+      isNodeDragging = false;
+      draggedNode = null;
+      nodeDragOrigin = null;
+      connectedEdges = [];
+      connectedLabels = [];
+      viewport.classList.remove('node-dragging');
+
+      const svgEl = container.querySelector('svg');
+      if (!svgEl) return;
+      updateDiagramBounds(svgEl);
+      refreshSvgCache(svgEl);
+      centerDiagram(false, false);
+    }
+
+    function updateDiagramBounds(svgEl) {
+      const current = (svgEl.getAttribute('viewBox') || `0 0 ${lastSvgWidth} ${lastSvgHeight}`)
+        .trim().split(/[\s,]+/).map(Number);
+      const base = baseViewBox && baseViewBox.length === 4 ? baseViewBox : current;
+      let minX = base[0];
+      let minY = base[1];
+      let maxX = base[0] + base[2];
+      let maxY = base[1] + base[3];
+
+      svgEl.querySelectorAll('g.node').forEach((node) => {
+        let box;
+        try { box = node.getBBox(); } catch (err) { return; }
+        const translate = getTranslate(node);
+        minX = Math.min(minX, translate.x + box.x);
+        minY = Math.min(minY, translate.y + box.y);
+        maxX = Math.max(maxX, translate.x + box.x + box.width);
+        maxY = Math.max(maxY, translate.y + box.y + box.height);
+      });
+
+      svgEl.querySelectorAll('path[data-edge="true"], g.edgeLabel').forEach((el) => {
+        let box;
+        try { box = el.getBBox(); } catch (err) { return; }
+        const translate = getTranslate(el);
+        minX = Math.min(minX, translate.x + box.x);
+        minY = Math.min(minY, translate.y + box.y);
+        maxX = Math.max(maxX, translate.x + box.x + box.width);
+        maxY = Math.max(maxY, translate.y + box.y + box.height);
+      });
+
+      const pad = 24;
+      const x = Math.floor(minX - pad);
+      const y = Math.floor(minY - pad);
+      const w = Math.ceil(maxX - minX + pad * 2);
+      const h = Math.ceil(maxY - minY + pad * 2);
+      svgEl.setAttribute('viewBox', `${x} ${y} ${w} ${h}`);
+      svgEl.setAttribute('width', String(w));
+      svgEl.setAttribute('height', String(h));
+      lastSvgWidth = w;
+      lastSvgHeight = h;
+    }
+
+    function refreshSvgCache(svgEl) {
+      const serializer = new XMLSerializer();
+      lastSvgString = serializer.serializeToString(svgEl);
+      postToSwift({
+        type: 'rendered',
+        width: Math.round(lastSvgWidth),
+        height: Math.round(lastSvgHeight),
+        svg: lastSvgString
+      });
+    }
+
+    viewport.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      const nodeEl = e.target && e.target.closest ? e.target.closest('g.node') : null;
+      if (nodeEl && container.contains(nodeEl) && beginNodeDrag(nodeEl, e)) return;
+      deselectNode();
+      isPanning = true;
+      panStartX = e.clientX - panX;
+      panStartY = e.clientY - panY;
+      viewport.classList.add('dragging');
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        deselectNode();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNodeKey) {
+        e.preventDefault();
+        window.deleteSelectedNode();
+      }
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (isNodeDragging) {
+        updateNodeDrag(e);
+        return;
+      }
+      if (!isPanning) return;
+      panX = e.clientX - panStartX;
+      panY = e.clientY - panStartY;
+      applyTransform();
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (isNodeDragging) {
+        finishNodeDrag();
+        return;
+      }
+      if (!isPanning) return;
+      isPanning = false;
+      viewport.classList.remove('dragging');
+    });
+
+    viewport.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        const rect = viewport.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const zoomFactor = Math.exp(-e.deltaY * 0.008);
+        const nextScale = Math.max(0.1, Math.min(8.0, scale * zoomFactor));
+        const ratio = nextScale / scale;
+        panX = mx - (mx - panX) * ratio;
+        panY = my - (my - panY) * ratio;
+        scale = nextScale;
+        applyTransform();
+      } else {
+        panX -= e.deltaX;
+        panY -= e.deltaY;
+        applyTransform();
+      }
+    }, { passive: false });
+
+    function extractSvgDimensions(svgEl) {
+      let w = 0;
+      let h = 0;
+      const vb = svgEl.getAttribute('viewBox');
+      if (vb) {
+        const parts = vb.trim().split(/[\s,]+/).map(Number);
+        if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+          w = parts[2];
+          h = parts[3];
+        }
+      }
+      if (!w || !h) {
+        const rect = svgEl.getBoundingClientRect();
+        w = rect.width / scale || parseFloat(svgEl.getAttribute('width')) || 800;
+        h = rect.height / scale || parseFloat(svgEl.getAttribute('height')) || 600;
+      }
+      return { width: w, height: h };
+    }
+
+    function dashArrayFor(style) {
+      if (style === 'dashed') return '8 5';
+      if (style === 'dotted') return '2 4';
+      return 'none';
+    }
+
+    function buildDiagramStyleCSS(cfg) {
+      const rules = [];
+
+      const fontDecls = [];
+      if (cfg.fontFamily) fontDecls.push('font-family:' + cfg.fontFamily + '!important');
+      if (cfg.fontSize) fontDecls.push('font-size:' + cfg.fontSize + 'px!important');
+      if (cfg.fontWeight) fontDecls.push('font-weight:' + cfg.fontWeight + '!important');
+      if (cfg.fontStyle) fontDecls.push('font-style:' + cfg.fontStyle + '!important');
+      if (cfg.fontColor) {
+        fontDecls.push('fill:' + cfg.fontColor + '!important');
+        fontDecls.push('color:' + cfg.fontColor + '!important');
+      }
+      if (fontDecls.length) {
+        rules.push('text, tspan, foreignObject, foreignObject * {' + fontDecls.join(';') + '}');
+      }
+
+      const elemDecls = [];
+      if (cfg.elementLineWidth) elemDecls.push('stroke-width:' + cfg.elementLineWidth + 'px!important');
+      if (cfg.elementLineColor) elemDecls.push('stroke:' + cfg.elementLineColor + '!important');
+      if (cfg.elementLineStyle) elemDecls.push('stroke-dasharray:' + dashArrayFor(cfg.elementLineStyle) + '!important');
+      if (elemDecls.length) {
+        rules.push([
+          '.node rect', '.node polygon', '.node circle', '.node ellipse', '.node path',
+          '.cluster rect', '.classGroup rect', '.er .entityBox',
+          '.er .attributeBoxOdd', '.er .attributeBoxEven', '.er .relationshipBox',
+          '.actor', '.note', '.labelBox', '.state rect', '.state polygon',
+          '.task', '.section0', '.section1', '.section2', '.legend rect'
+        ].join(',') + '{' + elemDecls.join(';') + '}');
+      }
+
+      const connDecls = [];
+      if (cfg.connectorLineWidth) connDecls.push('stroke-width:' + cfg.connectorLineWidth + 'px!important');
+      if (cfg.connectorLineColor) connDecls.push('stroke:' + cfg.connectorLineColor + '!important');
+      if (cfg.connectorLineStyle) connDecls.push('stroke-dasharray:' + dashArrayFor(cfg.connectorLineStyle) + '!important');
+      if (connDecls.length) {
+        rules.push([
+          '.edgePath .path', '.flowchart-link', '.edge', '.er .relationshipLine',
+          '.messageLine0', '.messageLine1', '.transition', '.connection',
+          '.link', '.taskLine', '.loopLine', '.divider', '.person'
+        ].join(',') + '{' + connDecls.join(';') + '}');
+      }
+
+      const arrowDecls = [];
+      if (cfg.connectorLineColor) {
+        arrowDecls.push('fill:' + cfg.connectorLineColor + '!important');
+        arrowDecls.push('stroke:' + cfg.connectorLineColor + '!important');
+      }
+      if (cfg.connectorLineWidth) arrowDecls.push('stroke-width:' + cfg.connectorLineWidth + 'px!important');
+      if (arrowDecls.length) {
+        rules.push('.arrowheadPath, .arrowhead, marker path, marker circle, marker polygon {' + arrowDecls.join(';') + '}');
+        rules.push('.custom-arrow.hollow path, .custom-arrow.hollow polygon { fill: none !important; }');
+      }
+
+      return rules.join('\n');
+    }
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const ARROW_FAMILIES = [
+      'point', 'circle', 'cross', 'diamond', 'bar', 'doubleBar', 'dot', 'square',
+      'vee', 'triangleOutline', 'aggregation', 'composition', 'dependency',
+      'extension', 'lollipop', 'oneOrMore', 'onlyOne', 'requirementArrow',
+      'zeroOrMore', 'zeroOrOne', 'barb'
+    ];
+
+    const CUSTOM_MARKERS = {
+      diamond: {
+        End: { refX: 20, refY: 7, paths: ['M 0 7 L 10 0 L 20 7 L 10 14 Z'] },
+        Start: { refX: 0, refY: 7, paths: ['M 0 7 L 10 0 L 20 7 L 10 14 Z'] }
+      },
+      bar: {
+        End: { refX: 18, refY: 7, paths: ['M 18 0 L 18 14'] },
+        Start: { refX: 2, refY: 7, paths: ['M 2 0 L 2 14'] }
+      },
+      doubleBar: {
+        End: { refX: 18, refY: 7, paths: ['M 8 0 L 8 14 M 18 0 L 18 14'] },
+        Start: { refX: 2, refY: 7, paths: ['M 2 0 L 2 14 M 12 0 L 12 14'] }
+      },
+      dot: {
+        End: { refX: 20, refY: 7, circles: [{ cx: 10, cy: 7, r: 6 }] },
+        Start: { refX: 0, refY: 7, circles: [{ cx: 10, cy: 7, r: 6 }] }
+      },
+      square: {
+        End: { refX: 16, refY: 7, paths: ['M 4 1 L 16 1 L 16 13 L 4 13 Z'] },
+        Start: { refX: 4, refY: 7, paths: ['M 4 1 L 16 1 L 16 13 L 4 13 Z'] }
+      },
+      vee: {
+        End: { refX: 20, refY: 7, paths: ['M 0 0 L 20 7 L 0 14'] },
+        Start: { refX: 0, refY: 7, paths: ['M 20 0 L 0 7 L 20 14'] }
+      },
+      triangleOutline: {
+        End: { refX: 20, refY: 7, hollow: true, paths: ['M 0 0 L 20 7 L 0 14 Z'] },
+        Start: { refX: 0, refY: 7, hollow: true, paths: ['M 20 0 L 0 7 L 20 14 Z'] }
+      },
+      aggregation: {
+        End: { refX: 20, refY: 7, hollow: true, paths: ['M 0 7 L 10 0 L 20 7 L 10 14 Z'] },
+        Start: { refX: 0, refY: 7, hollow: true, paths: ['M 0 7 L 10 0 L 20 7 L 10 14 Z'] }
+      },
+      composition: {
+        End: { refX: 20, refY: 7, paths: ['M 0 7 L 10 0 L 20 7 L 10 14 Z'] },
+        Start: { refX: 0, refY: 7, paths: ['M 0 7 L 10 0 L 20 7 L 10 14 Z'] }
+      },
+      dependency: {
+        End: { refX: 20, refY: 7, paths: ['M 0 0 L 20 7 L 0 14'] },
+        Start: { refX: 0, refY: 7, paths: ['M 20 0 L 0 7 L 20 14'] }
+      },
+      extension: {
+        End: { refX: 20, refY: 7, hollow: true, paths: ['M 0 0 L 20 7 L 0 14 Z'] },
+        Start: { refX: 0, refY: 7, hollow: true, paths: ['M 20 0 L 0 7 L 20 14 Z'] }
+      },
+      lollipop: {
+        End: { refX: 20, refY: 7, circles: [{ cx: 8, cy: 7, r: 6 }], paths: ['M 14 7 L 20 7'] },
+        Start: { refX: 0, refY: 7, circles: [{ cx: 12, cy: 7, r: 6 }], paths: ['M 0 7 L 6 7'] }
+      },
+      oneOrMore: {
+        End: { refX: 20, refY: 7, paths: ['M 20 0 L 0 7 L 20 14 M 2 0 L 2 14'] },
+        Start: { refX: 0, refY: 7, paths: ['M 0 0 L 20 7 L 0 14 M 18 0 L 18 14'] }
+      },
+      onlyOne: {
+        End: { refX: 14, refY: 7, paths: ['M 4 0 L 4 14 M 14 0 L 14 14'] },
+        Start: { refX: 6, refY: 7, paths: ['M 6 0 L 6 14 M 16 0 L 16 14'] }
+      },
+      requirementArrow: {
+        End: { refX: 20, refY: 7, paths: ['M 0 0 L 20 7 L 0 14 M 0 0 L 0 14'] },
+        Start: { refX: 0, refY: 7, paths: ['M 20 0 L 0 7 L 20 14 M 20 0 L 20 14'] }
+      },
+      zeroOrMore: {
+        End: { refX: 20, refY: 7, circles: [{ cx: 17, cy: 7, r: 4 }], paths: ['M 20 0 L 0 7 L 20 14'] },
+        Start: { refX: 0, refY: 7, circles: [{ cx: 3, cy: 7, r: 4 }], paths: ['M 0 0 L 20 7 L 0 14'] }
+      },
+      zeroOrOne: {
+        End: { refX: 20, refY: 7, circles: [{ cx: 8, cy: 7, r: 5 }], paths: ['M 16 0 L 16 14'] },
+        Start: { refX: 0, refY: 7, circles: [{ cx: 12, cy: 7, r: 5 }], paths: ['M 4 0 L 4 14'] }
+      },
+      barb: {
+        End: { refX: 20, refY: 7, paths: ['M 20 7 L 8 13 L 13 7 L 8 1 Z'] },
+        Start: { refX: 0, refY: 7, paths: ['M 0 7 L 12 13 L 7 7 L 12 1 Z'] }
+      }
+    };
+
+    function createCustomMarker(svgEl, id, family, direction) {
+      const definition = CUSTOM_MARKERS[family] && CUSTOM_MARKERS[family][direction];
+      if (!definition) return null;
+      let defs = svgEl.querySelector('defs');
+      if (!defs) {
+        defs = document.createElementNS(SVG_NS, 'defs');
+        svgEl.insertBefore(defs, svgEl.firstChild);
+      }
+      const marker = document.createElementNS(SVG_NS, 'marker');
+      marker.setAttribute('id', id);
+      marker.setAttribute('class', 'marker custom-arrow' + (definition.hollow ? ' hollow' : ''));
+      marker.setAttribute('viewBox', '0 0 20 14');
+      marker.setAttribute('refX', String(definition.refX));
+      marker.setAttribute('refY', String(definition.refY));
+      marker.setAttribute('markerWidth', '13');
+      marker.setAttribute('markerHeight', '11');
+      marker.setAttribute('orient', 'auto');
+      marker.setAttribute('markerUnits', 'userSpaceOnUse');
+
+      (definition.paths || []).forEach((d) => {
+        const path = document.createElementNS(SVG_NS, 'path');
+        path.setAttribute('d', d);
+        marker.appendChild(path);
+      });
+      (definition.circles || []).forEach((c) => {
+        const circle = document.createElementNS(SVG_NS, 'circle');
+        circle.setAttribute('cx', String(c.cx));
+        circle.setAttribute('cy', String(c.cy));
+        circle.setAttribute('r', String(c.r));
+        marker.appendChild(circle);
+      });
+      defs.appendChild(marker);
+      return marker;
+    }
+
+    function markerExists(svgEl, id) {
+      return Array.from(svgEl.querySelectorAll('marker')).some((marker) => marker.getAttribute('id') === id);
+    }
+
+    function applyArrowheadStyle(svgEl, style) {
+      if (!style || style === 'point') return;
+      const remove = style === 'none';
+      const familyPattern = ARROW_FAMILIES.join('|');
+      const markerPattern = new RegExp('^(.*-)(' + familyPattern + ')(End|Start)(-margin)?$');
+
+      svgEl.querySelectorAll('[marker-end], [marker-start]').forEach((el) => {
+        ['marker-end', 'marker-start'].forEach((attr) => {
+          const value = el.getAttribute(attr);
+          if (!value) return;
+          if (remove) {
+            el.removeAttribute(attr);
+            return;
+          }
+          const match = value.match(/^url\(#(.+)\)$/);
+          if (!match) return;
+          const parsed = match[1].match(markerPattern);
+          if (!parsed) return;
+          const prefix = parsed[1];
+          const direction = parsed[3];
+          const margin = parsed[4] || '';
+          const targetId = prefix + style + direction + margin;
+          if (targetId === match[1]) return;
+          if (!markerExists(svgEl, targetId) && CUSTOM_MARKERS[style]) {
+            createCustomMarker(svgEl, targetId, style, direction);
+          }
+          if (!markerExists(svgEl, targetId)) return;
+          el.setAttribute(attr, 'url(#' + targetId + ')');
+        });
+      });
+    }
+
+    function scaleArrowheads(svgEl, connectorWidth) {
+      const width = Number(connectorWidth) || 1;
+      const factor = 0.5 + 0.5 * width;
+      if (Math.abs(factor - 1) < 0.001) return;
+      svgEl.querySelectorAll('marker').forEach((marker) => {
+        const w = parseFloat(marker.getAttribute('markerWidth'));
+        const h = parseFloat(marker.getAttribute('markerHeight'));
+        if (isFinite(w)) marker.setAttribute('markerWidth', String(w * factor));
+        if (isFinite(h)) marker.setAttribute('markerHeight', String(h * factor));
+      });
+    }
+
+    function bringConnectorsToFront(svgEl) {
+      const root = svgEl.querySelector('g.root') || svgEl;
+      const connectorClasses = [
+        'edgePaths', 'edgeLabels', 'connections', 'connection',
+        'messageLines', 'messageLine0', 'messageLine1', 'lines', 'line'
+      ];
+      Array.from(root.children)
+        .filter((el) => el.classList && connectorClasses.some((name) => el.classList.contains(name)))
+        .forEach((el) => root.appendChild(el));
+    }
+
+    async function renderMermaidAsync(code, config) {
+      const trimmed = (code || '').trim();
+      if (!trimmed) {
+        deselectNode();
+        container.innerHTML = '';
+        emptyState.style.display = 'flex';
+        lastSvgString = '';
+        lastSvgWidth = 0;
+        lastSvgHeight = 0;
+        postToSwift({ type: 'rendered', width: 0, height: 0, svg: '' });
+        return;
+      }
+
+      emptyState.style.display = 'none';
+      deselectNode();
+      connectedEdges = [];
+      connectedLabels = [];
+      isNodeDragging = false;
+      draggedNode = null;
+      nodeDragOrigin = null;
+
+      try {
+        const themeVars = Object.assign({}, config.themeVariables || {});
+        if (config.fontFamily) {
+          themeVars.fontFamily = config.fontFamily;
+          themeVars.altFontFamily = config.fontFamily;
+        }
+        if (config.fontSize) themeVars.fontSize = config.fontSize + 'px';
+        if (config.fontColor) {
+          themeVars.primaryTextColor = config.fontColor;
+          themeVars.textColor = config.fontColor;
+          themeVars.nodeTextColor = config.fontColor;
+          themeVars.titleColor = config.fontColor;
+        }
+        if (config.elementLineColor) {
+          themeVars.primaryBorderColor = config.elementLineColor;
+          themeVars.nodeBorder = config.elementLineColor;
+          themeVars.clusterBorder = config.elementLineColor;
+        }
+        if (config.connectorLineColor) {
+          themeVars.lineColor = config.connectorLineColor;
+          themeVars.defaultLinkColor = config.connectorLineColor;
+        }
+
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: 'loose',
+          theme: config.theme || 'default',
+          themeVariables: themeVars,
+          themeCSS: buildDiagramStyleCSS(config),
+          look: config.look || 'classic',
+          flowchart: {
+            curve: config.curve || 'basis',
+            htmlLabels: true
+          },
+          fontFamily: config.fontFamily || '-apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif'
+        });
+
+        await mermaid.parse(trimmed);
+        renderCounter += 1;
+        const id = 'mermaid-svg-' + renderCounter;
+        const { svg } = await mermaid.render(id, trimmed);
+
+        container.innerHTML = svg;
+        container.style.opacity = '1';
+
+        const svgEl = container.querySelector('svg');
+        if (svgEl) {
+          applyArrowheadStyle(svgEl, config.arrowheadStyle);
+          scaleArrowheads(svgEl, config.connectorLineWidth);
+          bringConnectorsToFront(svgEl);
+          const dims = extractSvgDimensions(svgEl);
+          lastSvgWidth = dims.width;
+          lastSvgHeight = dims.height;
+          baseViewBox = (svgEl.getAttribute('viewBox') || `0 0 ${dims.width} ${dims.height}`)
+            .trim().split(/[\s,]+/).map(Number);
+
+          svgEl.setAttribute('width', `${dims.width}`);
+          svgEl.setAttribute('height', `${dims.height}`);
+          svgEl.style.maxWidth = 'none';
+
+          const serializer = new XMLSerializer();
+          lastSvgString = serializer.serializeToString(svgEl);
+
+          if (!hasInitialFit) {
+            hasInitialFit = true;
+            requestAnimationFrame(() => centerDiagram(true));
+          }
+
+          postToSwift({
+            type: 'rendered',
+            width: Math.round(dims.width),
+            height: Math.round(dims.height),
+            svg: lastSvgString
+          });
+        }
+      } catch (err) {
+        container.style.opacity = '0.45';
+        const message = (err && (err.message || err.str)) ? (err.message || err.str) : String(err);
+        let line = null;
+        if (err && err.hash && typeof err.hash.line === 'number') {
+          line = err.hash.line + 1;
+        } else {
+          const m = message.match(/line\s+(\d+)/i);
+          if (m) line = parseInt(m[1], 10);
+        }
+        postToSwift({
+          type: 'error',
+          message: message,
+          line: line
+        });
+      }
+    }
+
+    window.renderMermaid = function(code, config) {
+      renderMermaidAsync(code, config);
+    };
+
+    window.exportSVG = function(padding, requestId) {
+      try {
+        const svgEl = container.querySelector('svg');
+        if (!svgEl) {
+          postToSwift({ type: 'svgExportError', requestId, message: 'There is no valid diagram to export.' });
+          return;
+        }
+
+        const dims = extractSvgDimensions(svgEl);
+        const pad = Math.max(0, Number(padding) || 0);
+        const cloned = svgEl.cloneNode(true);
+        cloned.querySelectorAll('.selected').forEach((el) => el.classList.remove('selected'));
+        cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        cloned.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+
+        const viewBox = (cloned.getAttribute('viewBox') || `0 0 ${dims.width} ${dims.height}`)
+          .trim().split(/[\s,]+/).map(Number);
+        const x = viewBox.length === 4 ? viewBox[0] : 0;
+        const y = viewBox.length === 4 ? viewBox[1] : 0;
+        const w = viewBox.length === 4 ? viewBox[2] : dims.width;
+        const h = viewBox.length === 4 ? viewBox[3] : dims.height;
+
+        cloned.setAttribute('viewBox', `${x - pad} ${y - pad} ${w + pad * 2} ${h + pad * 2}`);
+        cloned.setAttribute('width', String(w + pad * 2));
+        cloned.setAttribute('height', String(h + pad * 2));
+
+        const serializer = new XMLSerializer();
+        const svgText = '<?xml version="1.0" encoding="UTF-8"?>\n' + serializer.serializeToString(cloned);
+        const utf8 = unescape(encodeURIComponent(svgText));
+        postToSwift({ type: 'svgExportReady', requestId, base64: btoa(utf8) });
+      } catch (err) {
+        const message = (err && (err.message || err.str)) ? (err.message || err.str) : String(err);
+        postToSwift({ type: 'svgExportError', requestId, message });
+      }
+    };
+
+    window.exportRaster = function(dpi, backgroundHex, padding, requestId) {
+      try {
+        const svgEl = container.querySelector('svg');
+        if (!svgEl) {
+          postToSwift({ type: 'exportError', requestId, message: 'There is no valid diagram to export.' });
+          return;
+        }
+
+        const dims = extractSvgDimensions(svgEl);
+        const pad = typeof padding === 'number' ? padding : 24;
+        const scaleFactor = dpi / 96.0;
+
+        const logicalW = dims.width + pad * 2;
+        const logicalH = dims.height + pad * 2;
+
+        const maxDim = 16384;
+        let effectiveScale = scaleFactor;
+        if (logicalW * effectiveScale > maxDim || logicalH * effectiveScale > maxDim) {
+          effectiveScale = Math.min(maxDim / logicalW, maxDim / logicalH);
+        }
+
+        const pixelW = Math.max(1, Math.round(logicalW * effectiveScale));
+        const pixelH = Math.max(1, Math.round(logicalH * effectiveScale));
+
+        const cloned = svgEl.cloneNode(true);
+        cloned.querySelectorAll('.selected').forEach((el) => el.classList.remove('selected'));
+        cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        cloned.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+        cloned.setAttribute('width', `${dims.width}`);
+        cloned.setAttribute('height', `${dims.height}`);
+
+        const serializer = new XMLSerializer();
+        const svgText = serializer.serializeToString(cloned);
+        const svgDataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgText);
+
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = pixelW;
+            canvas.height = pixelH;
+            const ctx = canvas.getContext('2d');
+
+            if (backgroundHex && backgroundHex !== 'transparent') {
+              ctx.fillStyle = backgroundHex;
+              ctx.fillRect(0, 0, pixelW, pixelH);
+            }
+
+            ctx.scale(effectiveScale, effectiveScale);
+            ctx.drawImage(img, pad, pad, dims.width, dims.height);
+
+            const dataUrl = canvas.toDataURL('image/png');
+            const base64 = dataUrl.split(',')[1];
+            postToSwift({
+              type: 'exportReady',
+              requestId,
+              base64,
+              pixelWidth: pixelW,
+              pixelHeight: pixelH,
+              dpi: dpi
+            });
+          } catch (canvasErr) {
+            postToSwift({
+              type: 'exportError',
+              requestId,
+              message: 'Failed to rasterize the diagram: ' + (canvasErr.message || String(canvasErr))
+            });
+          }
+        };
+        img.onerror = () => {
+          postToSwift({
+            type: 'exportError',
+            requestId,
+            message: 'Could not load the SVG for rasterization.'
+          });
+        };
+        img.src = svgDataUrl;
+      } catch (e) {
+        postToSwift({
+          type: 'exportError',
+          requestId,
+          message: e.message || String(e)
+        });
+      }
+    };
+
+    postToSwift({ type: 'ready' });
+  </script>
+</body>
+</html>
